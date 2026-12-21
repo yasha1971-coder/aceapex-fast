@@ -269,6 +269,145 @@ AXF_INLINE uint32_t axf_dec_block_of(const axf_arc_t* a, uint32_t b, uint8_t* ds
     return axf_dec_block(a->data + o, (size_t)(e - o), dst, axf_block_len(a, b), a->mm);
 }
 
+/* ---- header version 8: absolute-source commands with block digests (docs/FORMAT_FAST.md 7; FASTP7-EMBED-1) ----
+ * Archive: the 68-byte header (version 8, profile 5, u32 min_dist = 32 at offset 40), u64 boff[nb + 1], u64 bsum[nb]
+ * (XXH3-64 of each block's original bytes), then the blocks.
+ * Block: u32 ncmd, u32 next, u32 tail, u32 cmd[ncmd], u8 ext[next], u8 lit[], u8 pad[64] (zero, checked).
+ * Command: ll literals, then m bytes from offset src of the block's output (src + 32 <= the match position).
+ *   normal (bit 31 = 0): ll = bits 0..4, m = bits 5..9 + 1 (1..32), src = bits 10..30
+ *   escape (bit 31 = 1): lf = bits 0..5 (63: 63 + literal extension, version 3's code), mf = bits 6..10, src = bits 11..30;
+ *                        lf < 32: m = 33 + mf, mf = 31: m = 64 + match extension (1-3 bytes of 7 bits, shortest form);
+ *                        lf >= 32: m = 1 + mf.
+ * The fast path takes groups of 4 commands while 4 commands, 256 bytes of output room and 128 readable literal bytes (pad
+ * included) remain; one comparison per command - (word >> 10) + 32 > output position before the literals - leaves the group
+ * for an escape (bit 31 makes the shifted word larger than any block) and for a source inside the last 32 bytes. Every
+ * other command is copied exactly, with every bound checked. Contract as axf_dec_block: n bytes or 0, no read outside
+ * [src, src + ssz), no write outside [dst, dst + n). */
+#define AXF8_VERSION      8u
+#define AXF8_PROFILE      5u
+#define AXF8_MIN_DIST     32u
+typedef struct {
+    uint64_t orig, payload;
+    uint32_t bs, nb;
+    const uint8_t* tab;    /* u64 boff[nb + 1] */
+    const uint8_t* sum;    /* u64 bsum[nb] */
+    const uint8_t* data;   /* payload */
+} axf8_arc_t;
+AXF_INLINE uint64_t axf8_boff(const axf8_arc_t* a, uint32_t i) { return axf_rd64(a->tab + 8ull * i); }
+AXF_INLINE uint64_t axf8_bsum(const axf8_arc_t* a, uint32_t i) { return axf_rd64(a->sum + 8ull * i); }
+AXF_INLINE int axf_is_v8(const uint8_t* p, size_t n) {
+    return n >= 68 && memcmp(p, "ACEPX2\0\0", 8) == 0 && axf_rd32(p + 8) == AXF8_VERSION;
+}
+/* the 68-byte header alone; 0 or -2 */
+static int axf8_open_header(const uint8_t* p, axf8_arc_t* a) {
+    if (!axf_is_v8(p, 68)) return -2;
+    a->orig = axf_rd64(p + 12); a->bs = axf_rd32(p + 20); a->nb = axf_rd32(p + 24); a->payload = axf_rd64(p + 44);
+    if (axf_rd64(p + 52) != 0 || axf_rd64(p + 60) != 0) return -2;                 /* reserved: must be zero */
+    if (axf_rd32(p + 36) != AXF8_PROFILE || axf_rd32(p + 40) != AXF8_MIN_DIST) return -2;
+    if (a->bs == 0 || a->bs > AXF_BLOCK_MAX || a->nb == 0 || a->orig == 0) return -2;
+    if ((uint64_t)a->nb * a->bs < a->orig || (uint64_t)(a->nb - 1) * a->bs >= a->orig) return -2;
+    if (a->payload / (AXF_BHDR + AXF_PAD) < a->nb) return -2;                        /* every block >= header + pad */
+    return 0;
+}
+/* header, both tables and the payload inside n bytes (n may exceed what is in memory, as axf_open64); 0 or -2 */
+static int axf8_open64(const uint8_t* p, uint64_t n, axf8_arc_t* a) {
+    uint64_t need, prev, i;
+    if (n < 68 || axf8_open_header(p, a) != 0) return -2;
+    need = 68 + 8ull * ((uint64_t)a->nb + 1) + 8ull * a->nb;
+    if (need > n || a->payload > n - need) return -2;
+    a->tab = p + 68; a->sum = a->tab + 8ull * ((uint64_t)a->nb + 1); a->data = p + (size_t)need;
+    if (axf8_boff(a, 0) != 0 || axf8_boff(a, a->nb) != a->payload) return -2;
+    prev = 0;
+    for (i = 1; i <= a->nb; i++) {
+        const uint64_t o = axf8_boff(a, (uint32_t)i);
+        if (o < prev || o - prev < AXF_BHDR + AXF_PAD) return -2;
+        prev = o;
+    }
+    return 0;
+}
+static int axf8_open(const uint8_t* p, size_t n, axf8_arc_t* a) { return axf8_open64(p, (uint64_t)n, a); }
+AXF_INLINE uint32_t axf8_block_len(const axf8_arc_t* a, uint32_t b) {
+    const uint64_t st = (uint64_t)b * a->bs;
+    return (uint32_t)(a->orig - st < a->bs ? a->orig - st : a->bs);
+}
+/* a match extension: 1-3 bytes of 7 bits, low group first, bit 7 = another byte follows; shortest form only. 1 or 0 (bad) */
+AXF_INLINE int axf8_varint(const uint8_t** ext, const uint8_t* eend, uint32_t* v) {
+    uint32_t r = 0, i;
+    for (i = 0; i < 21; i += 7) {
+        uint8_t u;
+        if (*ext >= eend) return 0;
+        u = *(*ext)++; r |= (uint32_t)(u & 127u) << i;
+        if (!(u & 128u)) { if (u == 0 && i) return 0; *v = r; return 1; }
+    }
+    return 0;                                                       /* a fourth byte */
+}
+/* one command of a group; `goto exact` leaves the group */
+#define AXF8_FAST(c, o, l, dst) { \
+    const uint32_t t_ = axf_rd32(c), s_ = t_ >> 10; \
+    if (AXF_UNLIKELY(s_ + 32u > (uint32_t)((o) - (dst)))) goto exact; \
+    {   const uint32_t a_ = t_ & 31u, m_ = ((t_ >> 5) & 31u) + 1u; \
+        axf_cp32(o, l); axf_cp32((o) + a_, (dst) + s_); (o) += a_ + m_; (l) += a_; (c) += 4; } }
+AXF_INLINE uint32_t axf8_dec_block_g(const uint8_t* src, size_t ssz, uint8_t* dst, uint32_t n) {
+    static const uint8_t zero[AXF_PAD] = {0};
+    uint32_t ncmd, next, tail;
+    const uint8_t *c, *cend, *x, *xe, *l, *le;
+    uint8_t *o, *oe;
+    if (ssz < AXF_BHDR + AXF_PAD) return 0;
+    ncmd = axf_rd32(src); next = axf_rd32(src + 4); tail = axf_rd32(src + 8);
+    if ((uint64_t)AXF_BHDR + 4ull * ncmd + next + AXF_PAD > ssz) return 0;
+    c = src + AXF_BHDR; cend = c + 4ull * ncmd; x = cend; xe = x + next; l = xe;
+    le = src + ssz - AXF_PAD;                       /* literals end here; the pad [le, le + 64) is readable and must be zero */
+    if (memcmp(le, zero, AXF_PAD) != 0) return 0;
+    o = dst; oe = dst + n;
+    while (c != cend) {
+        /* g groups of 4 commands with no bound check per command: a fast command reads 32 bytes at l and advances l by at
+         * most 31, writes 32 bytes at o and 32 at o + ll (ll <= 31) and advances o by at most 63. With 4g commands left,
+         * 256g bytes of output room and 128g bytes readable from l (pad included), every read and write of the run stays
+         * inside. After the run l may lie past le: checked once below. */
+        size_t g = (size_t)(cend - c) / 16u;
+        {   const size_t go = (size_t)(oe - o) / 256u, gl = (size_t)(le + AXF_PAD - l) / 128u;
+            if (go < g) g = go;
+            if (gl < g) g = gl; }
+        {   const uint8_t* const stop = c + 16u * g;
+            while (c < stop) {
+                AXF8_FAST(c, o, l, dst) AXF8_FAST(c, o, l, dst) AXF8_FAST(c, o, l, dst) AXF8_FAST(c, o, l, dst)
+            } }
+    exact:
+        if (AXF_UNLIKELY(l > le)) return 0;                          /* the run consumed literals that are not there */
+        if (c != cend) {                                             /* one command, every bound checked */
+            const uint32_t t = axf_rd32(c);
+            uint32_t ll, m, s; size_t p;
+            if (t >> 31) {
+                const uint32_t lf = t & 63u, mf = (t >> 6) & 31u; int bad = 0;
+                s = (t >> 11) & 0xfffffu; ll = lf;
+                if (lf == 63u) { ll += axf_ext(&x, xe, &bad); if (bad) return 0; }
+                if (lf < 32u) { m = 33u + mf; if (mf == 31u) { uint32_t v; if (!axf8_varint(&x, xe, &v)) return 0; m = 64u + v; } }
+                else m = 1u + mf;
+            } else { ll = t & 31u; m = ((t >> 5) & 31u) + 1u; s = t >> 10; }
+            if ((size_t)(le - l) < ll || (size_t)(oe - o) < ll) return 0;
+            /* l + ll <= le: 32-byte steps read at most 31 bytes into the pad; they need 32 bytes of room after the run */
+            if (ll <= 64u && (size_t)(oe - o) >= (size_t)ll + 32u) axf_cpw(o, l, ll); else memcpy(o, l, ll);
+            o += ll; l += ll; p = (size_t)(o - dst);
+            if ((size_t)s + AXF8_MIN_DIST > p) return 0;             /* the source is not 32 bytes behind the match */
+            if ((size_t)(oe - o) < m) return 0;
+            if ((size_t)(oe - o) >= (size_t)m + 31u) {               /* forward 32-byte steps: exact, the distance is >= 32 */
+                uint32_t k; for (k = 0; k < m; k += 32) axf_cp32(o + k, dst + s + k);
+            } else if (p - s >= m) memcpy(o, dst + s, m);            /* no overlap */
+            else { uint32_t k = 0; for (; k + 32 <= m; k += 32) axf_cp32(o + k, dst + s + k); if (k < m) memcpy(o + k, dst + s + k, m - k); }
+            o += m; c += 4;
+        }
+    }
+    if (x != xe || (size_t)(oe - o) != tail || (size_t)(le - l) != tail) return 0;
+    memcpy(o, l, tail);
+    return n;
+}
+#undef AXF8_FAST
+AXF_CLONES static uint32_t axf8_dec_block(const uint8_t* src, size_t ssz, uint8_t* dst, uint32_t n) { return axf8_dec_block_g(src, ssz, dst, n); }
+/* block b of an opened version-8 archive into dst (axf8_block_len(a, b) bytes); returns that length or 0 */
+AXF_INLINE uint32_t axf8_dec_block_of(const axf8_arc_t* a, uint32_t b, uint8_t* dst) {
+    const uint64_t o = axf8_boff(a, b), e = axf8_boff(a, b + 1);
+    return axf8_dec_block(a->data + o, (size_t)(e - o), dst, axf8_block_len(a, b));
+}
 /* ---- XXH3-64, seed 0, default secret (the header checksum). Scalar, written from the XXH3 specification; the same values
  * as XXH3_64bits on every host. ---- */
 /* The XXH3 default secret below is from xxHash: Copyright (C) 2012-2023 Yann Collet, BSD 2-Clause License;
@@ -714,6 +853,7 @@ int64_t axfast_original_size(const void* src, size_t n) {
     axf_arc_t a; const uint8_t* p = (const uint8_t*)src;
     if (!p) return AXFAST_ERR_DATA;
     if (axfast_is_empty(p, n)) return 0;
+    if (axf_is_v8(p, n)) { axf8_arc_t a8; if (axf8_open(p, n, &a8) != 0 || a8.orig > (uint64_t)INT64_MAX) return AXFAST_ERR_DATA; return (int64_t)a8.orig; }
     if (axf_open(p, n, &a) != 0 || a.orig > (uint64_t)INT64_MAX) return AXFAST_ERR_DATA;
     return (int64_t)a.orig;
 }
@@ -722,16 +862,56 @@ int64_t axfast_decompress(const void* src, size_t n, void* dst, size_t cap) {
     axf_arc_t a; const uint8_t* p = (const uint8_t*)src; uint8_t* out = (uint8_t*)dst; uint32_t b;
     if (!p) return AXFAST_ERR_DATA;
     if (axfast_is_empty(p, n)) return 0;
+    if (axf_is_v8(p, n)) {                             /* header version 8 (read only; block digests: axfast_check_blocks) */
+        axf8_arc_t a8;
+        if (axf8_open(p, n, &a8) != 0) return AXFAST_ERR_DATA;
+        if (a8.orig > cap) return AXFAST_ERR_BUFFER;
+        if (!out) return AXFAST_ERR_DATA;
+        for (b = 0; b < a8.nb; b++) if (!axf8_dec_block_of(&a8, b, out + (size_t)b * a8.bs)) return AXFAST_ERR_DATA;
+        return (int64_t)a8.orig;
+    }
     if (axf_open(p, n, &a) != 0) return AXFAST_ERR_DATA;
     if (a.orig > cap) return AXFAST_ERR_BUFFER;
     if (!out) return AXFAST_ERR_DATA;
     for (b = 0; b < a.nb; b++) if (!axf_dec_block_of(&a, b, out + (size_t)b * a.bs)) return AXFAST_ERR_DATA;
     return (int64_t)a.orig;
 }
+/* version 8: 1 when every block of the decoded original at dst (the n_out bytes axfast_decompress returned) has the digest
+ * stored for it, 0 when one differs or the archive is not a valid version-8 archive of n_out bytes */
+int axfast_check_blocks(const void* src, size_t n, const void* dst, size_t n_out) {
+    axf8_arc_t a8; const uint8_t* p = (const uint8_t*)src; uint32_t b;
+    if (!p || !dst || !axf_is_v8(p, n) || axf8_open(p, n, &a8) != 0 || a8.orig != n_out) return 0;
+    for (b = 0; b < a8.nb; b++) if (axfast_xxh3((const uint8_t*)dst + (size_t)b * a8.bs, axf8_block_len(&a8, b)) != axf8_bsum(&a8, b)) return 0;
+    return 1;
+}
+/* version 8: the covering blocks are decoded and each one's digest is checked (FORMAT_FAST 7.4) */
+static int64_t axfast8_range(const uint8_t* p, size_t n, uint64_t off, uint64_t len, uint8_t* out, size_t cap) {
+    axf8_arc_t a; uint8_t* tmp = NULL; uint64_t pos, end;
+    if (axf8_open(p, n, &a) != 0) return AXFAST_ERR_DATA;
+    if (off > a.orig || len > a.orig - off) return AXFAST_ERR_DATA;
+    if (len == 0) return 0;
+    if (len > cap) return AXFAST_ERR_BUFFER;
+    if (!out) return AXFAST_ERR_DATA;
+    for (pos = off, end = off + len; pos < end; ) {
+        const uint32_t b = (uint32_t)(pos / a.bs); const uint64_t bst = (uint64_t)b * a.bs; const uint32_t bl = axf8_block_len(&a, b);
+        uint64_t take = bst + bl - pos; if (take > end - pos) take = end - pos;
+        if (pos == bst && take == bl) {   /* the whole block lies in the range: straight into dst */
+            if (!axf8_dec_block_of(&a, b, out + (pos - off)) || axfast_xxh3(out + (pos - off), bl) != axf8_bsum(&a, b)) { free(tmp); return AXFAST_ERR_DATA; }
+        } else {
+            if (!tmp && !(tmp = (uint8_t*)malloc(a.bs))) return AXFAST_ERR_MEMORY;
+            if (!axf8_dec_block_of(&a, b, tmp) || axfast_xxh3(tmp, bl) != axf8_bsum(&a, b)) { free(tmp); return AXFAST_ERR_DATA; }
+            memcpy(out + (pos - off), tmp + (pos - bst), (size_t)take);
+        }
+        pos += take;
+    }
+    free(tmp);
+    return (int64_t)len;
+}
 int64_t axfast_decompress_range(const void* src, size_t n, uint64_t off, uint64_t len, void* dst, size_t cap) {
     axf_arc_t a; const uint8_t* p = (const uint8_t*)src; uint8_t* out = (uint8_t*)dst; uint8_t* tmp = NULL; uint64_t pos, end;
     if (!p) return AXFAST_ERR_DATA;
     if (axfast_is_empty(p, n)) return (off == 0 && len == 0) ? 0 : AXFAST_ERR_DATA;
+    if (axf_is_v8(p, n)) return axfast8_range(p, n, off, len, out, cap);
     if (axf_open(p, n, &a) != 0) return AXFAST_ERR_DATA;
     if (off > a.orig || len > a.orig - off) return AXFAST_ERR_DATA;
     if (len == 0) return 0;
