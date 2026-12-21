@@ -357,7 +357,11 @@ AXF_INLINE uint32_t axf8_dec_block_g(const uint8_t* src, size_t ssz, uint8_t* ds
     if ((uint64_t)AXF_BHDR + 4ull * ncmd + next + AXF_PAD > ssz) return 0;
     c = src + AXF_BHDR; cend = c + 4ull * ncmd; x = cend; xe = x + next; l = xe;
     le = src + ssz - AXF_PAD;                       /* literals end here; the pad [le, le + 64) is readable and must be zero */
+#ifndef AXF8_CONTROL_NO_PAD                         /* negative control of the reject claims only: the pad is not checked */
     if (memcmp(le, zero, AXF_PAD) != 0) return 0;
+#else
+    (void)zero;
+#endif
     o = dst; oe = dst + n;
     while (c != cend) {
         /* g groups of 4 commands with no bound check per command: a fast command reads 32 bytes at l and advances l by at
@@ -408,6 +412,7 @@ AXF_INLINE uint32_t axf8_dec_block_of(const axf8_arc_t* a, uint32_t b, uint8_t* 
     const uint64_t o = axf8_boff(a, b), e = axf8_boff(a, b + 1);
     return axf8_dec_block(a->data + o, (size_t)(e - o), dst, axf8_block_len(a, b));
 }
+
 /* ---- XXH3-64, seed 0, default secret (the header checksum). Scalar, written from the XXH3 specification; the same values
  * as XXH3_64bits on every host. ---- */
 /* The XXH3 default secret below is from xxHash: Copyright (C) 2012-2023 Yann Collet, BSD 2-Clause License;

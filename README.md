@@ -75,6 +75,9 @@ A new `bytes` object of 212 MB costs the page faults of fresh memory (C with a f
 **Links.**
 
 - Format: [docs/FORMAT_FAST.md](https://github.com/yasha1971-coder/aceapex/blob/main/docs/FORMAT_FAST.md) in ACEAPEX.
+- Header version 8 (FORMAT_FAST 7: absolute-source commands, an XXH3-64 per block; written by libaceapex level 26, a
+  draft in no release) is read, not written: `axfast_decompress`, `axfast_decompress_range` (checks the digests of the
+  blocks it decodes), `axfast_check_blocks`. Test: `tests/v8.c` on the archives of `tests/v8/`.
 - ACEAPEX DOI (all versions): [10.5281/zenodo.20440964](https://doi.org/10.5281/zenodo.20440964); 2.6.1:
   [10.5281/zenodo.23930083](https://doi.org/10.5281/zenodo.23930083).
 - lzbench: `aceapex_fast` is in [inikep/lzbench](https://github.com/inikep/lzbench) since #355, 2.6.1 since
