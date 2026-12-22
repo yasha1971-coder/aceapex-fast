@@ -22,6 +22,10 @@ jobs:
           ${{ matrix.cc }} -std=c99 -O2 -Wall -Wextra -Werror -I. tests/gen.c -o gen && mkdir in && ./gen in
           ${{ matrix.cc }} -std=c99 -O2 -Wall -Wextra -Werror -I. tests/rt.c axfast.c -o rt
           for f in $INPUTS; do echo "== $f"; ./rt in/$f; done
+      - name: header version 8 (read only) - archives of libaceapex level 26, one-rule mutants refused, flips
+        run: |
+          ${{ matrix.cc }} -std=c99 -pedantic -O2 -Wall -Wextra -Werror -I. tests/v8.c axfast.c -o v8
+          ./v8 tests/v8 tests/v8/hb_*.aet
       - name: XXH3, SIMD path == scalar (lengths 0..5000 and 12 up to 64 MiB + 7)
         run: |
           ${{ matrix.cc }} -std=c99 -O2 -Werror -DAXFAST_NO_SIMD -I. tests/xxh3_dump.c axfast.c -o xs && ./xs > s.txt
@@ -41,6 +45,9 @@ jobs:
           gcc -std=c99 -O2 -I. tests/rt.c axfast.c -o rt_x86
           aarch64-linux-gnu-gcc -static -std=c99 -O2 -Wall -Wextra -Werror -I. tests/rt.c axfast.c -o rt_a64
           for f in $INPUTS; do ./rt_x86 in/$f > a.txt; qemu-aarch64-static ./rt_a64 in/$f > b.txt; diff a.txt b.txt && echo "$f: aarch64 bytes == x86"; done
+          gcc -std=c99 -O2 -I. tests/v8.c axfast.c -o v8_x86 && ./v8_x86 tests/v8 tests/v8/hb_*.aet > a.txt
+          aarch64-linux-gnu-gcc -static -std=c99 -O2 -Wall -Wextra -Werror -I. tests/v8.c axfast.c -o v8_a64
+          qemu-aarch64-static ./v8_a64 tests/v8 tests/v8/hb_*.aet > b.txt; diff a.txt b.txt && tail -1 b.txt && echo "header version 8: aarch64 == x86"
   m32:
     name: 32-bit x86 (same bytes as 64-bit)
     runs-on: ubuntu-24.04
@@ -52,6 +59,9 @@ jobs:
           gcc -std=c99 -O2 -Wall -Wextra -Werror -I. tests/rt.c axfast.c -o rt64
           gcc -m32 -std=c99 -O2 -Wall -Wextra -Werror -I. tests/rt.c axfast.c -o rt32
           for f in $INPUTS; do ./rt64 in/$f > a.txt; ./rt32 in/$f > b.txt; diff a.txt b.txt && echo "$f: 32-bit bytes == 64-bit"; done
+          gcc -std=c99 -O2 -I. tests/v8.c axfast.c -o v8_64 && ./v8_64 tests/v8 tests/v8/hb_*.aet > a.txt
+          gcc -m32 -std=c99 -O2 -Wall -Wextra -Werror -I. tests/v8.c axfast.c -o v8_32 && ./v8_32 tests/v8 tests/v8/hb_*.aet > b.txt
+          diff a.txt b.txt && tail -1 b.txt && echo "header version 8: 32-bit == 64-bit"
   s390x:
     name: big-endian s390x under qemu (same bytes as x86)
     runs-on: ubuntu-24.04
@@ -63,6 +73,9 @@ jobs:
           gcc -std=c99 -O2 -Wall -Wextra -Werror -I. tests/rt.c axfast.c -o rt_x86
           s390x-linux-gnu-gcc -static -std=c99 -O2 -Wall -Wextra -Werror -I. tests/rt.c axfast.c -o rt_s390x
           for f in $INPUTS; do ./rt_x86 in/$f > a.txt; qemu-s390x-static ./rt_s390x in/$f > b.txt; diff a.txt b.txt && echo "$f: s390x round trip ok, bytes == x86"; done
+          gcc -std=c99 -O2 -I. tests/v8.c axfast.c -o v8_x86 && ./v8_x86 tests/v8 tests/v8/hb_*.aet > a.txt
+          s390x-linux-gnu-gcc -static -std=c99 -O2 -Wall -Wextra -Werror -I. tests/v8.c axfast.c -o v8_s390x
+          qemu-s390x-static ./v8_s390x tests/v8 tests/v8/hb_*.aet > b.txt; diff a.txt b.txt && tail -1 b.txt && echo "header version 8: s390x == x86"
   sanitize:
     name: ASan + UBSan round trips, fuzz 60 s, negative control
     runs-on: ubuntu-24.04
@@ -74,6 +87,7 @@ jobs:
           gcc -std=c99 $SAN -Wall -Wextra -Werror -I. tests/rt.c axfast.c -o rt
           gcc -std=c99 $SAN -Wall -Wextra -Werror -I. tests/fuzz.c axfast.c -o fuzz_mut
           for f in $INPUTS; do ./rt in/$f; done
+          gcc -std=c99 $SAN -Wall -Wextra -Werror -I. tests/v8.c axfast.c -o v8 && ./v8 tests/v8 tests/v8/hb_*.aet
           ./fuzz_mut 60
           if ./fuzz_mut control > control.txt 2>&1; then cat control.txt; echo "negative control NOT caught"; exit 1; fi
           grep -q 'ERROR: AddressSanitizer' control.txt && echo "negative control caught"
@@ -81,6 +95,7 @@ jobs:
         run: |
           SAN="-O1 -g -std=c99 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all"
           mkdir seeds && gcc $SAN -I. fuzz/make_seeds.c axfast.c -o make_seeds && ./make_seeds seeds
+          for f in tests/v8/*.aet; do { printf '\0'; cat "$f"; } > "seeds/raw_v8_$(basename "$f" .aet)"; done   # header version 8: raw-path seeds
           gcc $SAN -I. fuzz/fuzz_axfast.c fuzz/standalone.c axfast.c -o fz && ./fz 60 seeds/*
           gcc $SAN -DFUZZ_AXFAST_CONTROL -I. fuzz/fuzz_axfast.c fuzz/standalone.c axfast.c -o fzc
           if ./fzc 60 seeds/verify*; then echo "VERIFY-assert negative control NOT caught"; exit 1; fi; echo "VERIFY-assert negative control caught"

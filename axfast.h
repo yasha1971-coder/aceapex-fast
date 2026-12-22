@@ -30,6 +30,10 @@ int64_t axfast_original_size(const void* src, size_t n);
 int64_t axfast_decompress(const void* src, size_t n, void* dst, size_t cap);
 /* bytes [off, off + len) of the original -> dst (cap >= len); decodes only the blocks that cover the range */
 int64_t axfast_decompress_range(const void* src, size_t n, uint64_t off, uint64_t len, void* dst, size_t cap);
+/* header version 8 (docs/FORMAT_FAST.md 7, written by libaceapex level 26; read only here): 1 when every block of the
+ * decoded original at dst (n_out bytes, what axfast_decompress returned) has the XXH3-64 stored for it in the archive, else 0.
+ * axfast_decompress_range checks the blocks it decodes itself. */
+int     axfast_check_blocks(const void* src, size_t n, const void* dst, size_t n_out);
 /* XXH3-64 (seed 0) of n bytes: the header checksum field; callers can verify a decode against it */
 uint64_t axfast_xxh3(const void* p, size_t n);
 /* the checksum field of an archive's header (version 2 or 3), or 0 when n < 68 */
